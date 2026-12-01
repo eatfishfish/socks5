@@ -26,12 +26,13 @@ type Server struct {
 	config     *config.Config
 	proxy      *UpstreamProxy
 	bufferPool *sync.Pool // reused relay buffers
+	sharedUDP  *udpDispatcher
 }
 
 // New creates a new SOCKS5 server from the given configuration.
 func New(cfg *config.Config) *Server {
 	var proxy *UpstreamProxy
-	if cfg.HasUpstream() {
+	if cfg.HasUpstream() && !cfg.UDPOnly {
 		proxy = NewUpstreamProxy(cfg.UpstreamType, cfg.UpstreamAddr, cfg.UpstreamUser, cfg.UpstreamPass, cfg.BufferSize)
 	}
 	return &Server{
@@ -48,6 +49,14 @@ func (s *Server) Run() error {
 		return fmt.Errorf("listen on %s: %w", s.config.ListenAddr, err)
 	}
 	defer listener.Close()
+	if s.config.UDPPort != 0 {
+		s.sharedUDP, err = newUDPDispatcher(s.config.UDPPort)
+		if err != nil {
+			return fmt.Errorf("shared UDP listener: %w", err)
+		}
+		defer s.sharedUDP.Close()
+		log.Printf("Shared UDP relay listening on %s", s.sharedUDP.conn.LocalAddr())
+	}
 
 	log.Printf("SOCKS5 server listening on %s (auth: username/password)", s.config.ListenAddr)
 	if s.proxy != nil {
@@ -56,6 +65,9 @@ func (s *Server) Run() error {
 		log.Println("Upstream proxy: direct connection")
 	}
 	log.Printf("Buffer size: %d bytes", s.config.BufferSize)
+	if s.config.UDPOnly {
+		log.Println("UDP-only mode: TCP CONNECT disabled; TCP control connections remain enabled")
+	}
 
 	for {
 		conn, err := listener.Accept()
@@ -109,6 +121,11 @@ func (s *Server) handleConnection(client net.Conn) {
 
 	switch cmd {
 	case 0x01: // CONNECT
+		if s.config.UDPOnly {
+			log.Printf("[%s] TCP CONNECT rejected in UDP-only mode: %s", clientIP, targetAddr)
+			s.sendReply(client, 0x07, nil, nil) // command not supported
+			return
+		}
 		s.handleTCPConnect(client, targetAddr)
 	case 0x03: // UDP ASSOCIATE
 		s.handleUDPAssociate(client, targetAddr)
@@ -156,21 +173,29 @@ func (s *Server) handleUDPAssociate(client net.Conn, clientUDPEndpoint string) {
 	clientIP := client.RemoteAddr().String()
 
 	// Parse the client's requested UDP endpoint from the SOCKS5 request
-	host, portStr, _ := net.SplitHostPort(clientUDPEndpoint)
-	var clientUDPAddr *net.UDPAddr
-	if host != "" && host != "0.0.0.0" {
-		port, _ := net.LookupPort("udp", portStr)
-		clientUDPAddr = &net.UDPAddr{IP: net.ParseIP(host), Port: port}
-	}
+	_, portStr, _ := net.SplitHostPort(clientUDPEndpoint)
+	port, _ := net.LookupPort("udp", portStr)
+	clientUDPAddr := &net.UDPAddr{Port: port}
 
 	log.Printf("[%s] UDP ASSOCIATE requested (client UDP: %s)", clientIP, clientUDPEndpoint)
 
 	relay := newUDPRelay(client, clientUDPAddr, s.config.BufferSize)
-	localAddr, err := relay.Start()
+	var localAddr *net.UDPAddr
+	var err error
+	if s.sharedUDP != nil {
+		localAddr, err = s.sharedUDP.register(relay)
+	} else {
+		localAddr, err = relay.Start()
+	}
 	if err != nil {
 		log.Printf("[%s] UDP relay start failed: %v", clientIP, err)
 		s.sendReply(client, 0x04, nil, nil)
 		return
+	}
+	defer relay.Close()
+	// Advertise the reachable local interface, rather than a wildcard address.
+	if tcpAddr, ok := client.LocalAddr().(*net.TCPAddr); ok && tcpAddr.IP.To4() != nil {
+		localAddr = &net.UDPAddr{IP: tcpAddr.IP, Port: localAddr.Port}
 	}
 
 	log.Printf("[%s] UDP ASSOCIATE relay established at %s", clientIP, localAddr)
@@ -182,9 +207,8 @@ func (s *Server) handleUDPAssociate(client net.Conn, clientUDPEndpoint string) {
 		return
 	}
 
-	// Block until the TCP control connection closes
-	// Use io.Copy to /dev/null-like pattern instead of busy-loop reading 1 byte
-	io.Copy(io.Discard, client)
+	// The relay owns the TCP control reader and closes done on disconnect.
+	<-relay.done
 
 	log.Printf("[%s] UDP ASSOCIATE CLOSED", clientIP)
 }
@@ -275,7 +299,43 @@ func (s *Server) sendReply(conn net.Conn, rep byte, bindAddr net.Addr, udpAddr *
 // A 5-minute idle timeout triggers a force-close to clean up stalled connections.
 // Buffers are obtained from a sync.Pool to reduce GC pressure.
 func (s *Server) relayTCP(client, target net.Conn, clientIP, targetAddr string) {
+	s.relayTCPWithIdleTimeout(client, target, clientIP, targetAddr, 5*time.Minute)
+}
+
+// activityConn hides optional io.Copy fast paths so all transferred bytes pass
+// through Read/Write and update the shared idle clock.
+type activityConn struct {
+	net.Conn
+	touch func()
+}
+
+func (c activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (c activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (s *Server) relayTCPWithIdleTimeout(client, target net.Conn, clientIP, targetAddr string, idleTimeout time.Duration) {
 	pool := s.bufferPool
+	var activityMu sync.Mutex
+	lastActivity := time.Now()
+	touch := func() {
+		activityMu.Lock()
+		lastActivity = time.Now()
+		activityMu.Unlock()
+	}
+	clientIO := activityConn{Conn: client, touch: touch}
+	targetIO := activityConn{Conn: target, touch: touch}
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -285,19 +345,16 @@ func (s *Server) relayTCP(client, target net.Conn, clientIP, targetAddr string) 
 
 	// Shared done channel — when one direction errors out, the other is force-closed
 	done := make(chan struct{})
+	var closeOnce sync.Once
 	forceClose := func() {
-		select {
-		case <-done:
-		default:
-			close(done)
-		}
+		closeOnce.Do(func() { close(done) })
 	}
 
 	// Client -> Target (upload direction)
 	go func(buf *[]byte) {
 		defer wg.Done()
 		defer pool.Put(buf)
-		_, err := io.CopyBuffer(target, client, *buf)
+		_, err := io.CopyBuffer(targetIO, clientIO, *buf)
 		// Client done sending — half-close target's write side so the server
 		// knows the request is complete (e.g., end of HTTP request body).
 		if err == nil {
@@ -313,7 +370,7 @@ func (s *Server) relayTCP(client, target net.Conn, clientIP, targetAddr string) 
 	go func(buf *[]byte) {
 		defer wg.Done()
 		defer pool.Put(buf)
-		_, err := io.CopyBuffer(client, target, *buf)
+		_, err := io.CopyBuffer(clientIO, targetIO, *buf)
 		if err == nil {
 			if tcpClient, ok := client.(*net.TCPConn); ok {
 				tcpClient.CloseWrite()
@@ -323,35 +380,49 @@ func (s *Server) relayTCP(client, target net.Conn, clientIP, targetAddr string) 
 		}
 	}(buf2)
 
-	// Idle timeout: if neither direction finishes within 5 minutes, force-close
-	idleTimer := time.NewTimer(5 * time.Minute)
+	// Both directions share one idle clock: traffic in either direction keeps
+	// the tunnel alive. Recheck activity when the timer fires instead of
+	// resetting a timer on every read/write.
+	idleTimer := time.NewTimer(idleTimeout)
+	defer idleTimer.Stop()
 	doneCh := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(doneCh)
 	}()
 
-	select {
-	case <-doneCh:
-		// Both directions completed naturally
-		idleTimer.Stop()
-	case <-done:
-		// One direction failed — force-close everything
-		idleTimer.Stop()
-		client.Close()
-		target.Close()
-		// Wait briefly for goroutines to finish
+relayLoop:
+	for {
 		select {
 		case <-doneCh:
-		case <-time.After(2 * time.Second):
-		}
-	case <-idleTimer.C:
-		// Idle timeout — force-close everything
-		client.Close()
-		target.Close()
-		select {
-		case <-doneCh:
-		case <-time.After(2 * time.Second):
+			// Both directions completed naturally
+			break relayLoop
+		case <-done:
+			// One direction failed — force-close everything
+			client.Close()
+			target.Close()
+			// Wait briefly for goroutines to finish
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+			}
+			break relayLoop
+		case <-idleTimer.C:
+			activityMu.Lock()
+			remaining := idleTimeout - time.Since(lastActivity)
+			activityMu.Unlock()
+			if remaining > 0 {
+				idleTimer.Reset(remaining)
+				continue
+			}
+			// Idle timeout — force-close everything
+			client.Close()
+			target.Close()
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+			}
+			break relayLoop
 		}
 	}
 

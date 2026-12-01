@@ -117,20 +117,215 @@ type targetSession struct {
 
 // UDPRelay manages SOCKS5 UDP ASSOCIATE relay.
 type UDPRelay struct {
-	clientConn net.Conn     // TCP control connection
-	clientAddr *net.UDPAddr // client's UDP endpoint
-	relayConn  *net.UDPConn // local UDP relay socket
-	bufSize    int
-	done       chan struct{}
-	mu         sync.Mutex
-	sessions   map[string]*targetSession // target "host:port" -> session
+	clientConn net.Conn // TCP control connection
+	// clientIP is the address authenticated on the TCP control connection.
+	// UDP datagrams must come from this address; otherwise an open relay could
+	// be used by an unrelated host to inject traffic.
+	clientIP     net.IP
+	clientAddr   *net.UDPAddr // client's UDP endpoint
+	relayConn    *net.UDPConn // local UDP relay socket
+	bufSize      int
+	done         chan struct{}
+	mu           sync.Mutex
+	sessions     map[string]*targetSession // target "host:port" -> session
+	dispatcher   *udpDispatcher
+	packets      chan udpDatagram
+	dataOnly     bool
+	lastActivity time.Time
+}
+
+type udpDatagram struct {
+	data []byte
+	addr *net.UDPAddr
+}
+
+// udpDispatcher authorizes shared-port traffic by authenticated TCP peer IP.
+// Each actual UDP source gets an independent relay, regardless of the endpoint
+// declared in UDP ASSOCIATE. Controls and data mappings have separate lifetimes.
+type udpDispatcher struct {
+	conn        *net.UDPConn
+	mu          sync.Mutex
+	controls    map[*UDPRelay]bool
+	flows       map[string]*UDPRelay
+	done        chan struct{}
+	closeOnce   sync.Once
+	idleTimeout time.Duration
+}
+
+func newUDPDispatcher(port int) (*udpDispatcher, error) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		return nil, err
+	}
+	d := &udpDispatcher{conn: c, controls: make(map[*UDPRelay]bool), flows: make(map[string]*UDPRelay), done: make(chan struct{}), idleTimeout: 120 * time.Second}
+	go d.loop()
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-d.done:
+				return
+			case now := <-ticker.C:
+				d.expire(now)
+			}
+		}
+	}()
+	return d, nil
+}
+
+func (d *udpDispatcher) register(r *UDPRelay) (*net.UDPAddr, error) {
+	if r.clientIP == nil || r.clientIP.IsUnspecified() {
+		return nil, fmt.Errorf("cannot determine UDP client's TCP peer IP")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	select {
+	case <-d.done:
+		return nil, fmt.Errorf("UDP listener is closed")
+	default:
+	}
+	r.dispatcher = d
+	r.relayConn = d.conn
+	d.controls[r] = true
+	go func() { io.Copy(io.Discard, r.clientConn); r.Close() }()
+	return d.conn.LocalAddr().(*net.UDPAddr), nil
+}
+
+func (d *udpDispatcher) unregister(r *UDPRelay) {
+	d.mu.Lock()
+	delete(d.controls, r)
+	for control := range d.controls {
+		if control.clientIP.Equal(r.clientIP) {
+			d.mu.Unlock()
+			return
+		}
+	}
+	var expired []*UDPRelay
+	for key, flow := range d.flows {
+		if flow.clientIP.Equal(r.clientIP) {
+			delete(d.flows, key)
+			expired = append(expired, flow)
+		}
+	}
+	d.mu.Unlock()
+	for _, flow := range expired {
+		flow.Close()
+	}
+}
+
+func (d *udpDispatcher) expire(now time.Time) {
+	d.mu.Lock()
+	var expired []*UDPRelay
+	for key, flow := range d.flows {
+		flow.mu.Lock()
+		idle := now.Sub(flow.lastActivity) >= d.idleTimeout
+		flow.mu.Unlock()
+		if idle {
+			delete(d.flows, key)
+			expired = append(expired, flow)
+		}
+	}
+	d.mu.Unlock()
+	for _, flow := range expired {
+		flow.Close()
+	}
+}
+
+func (d *udpDispatcher) loop() {
+	buf := make([]byte, maxUDPPacket)
+	for {
+		n, addr, err := d.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		// Invalid datagrams cannot allocate mappings or renew their idle time.
+		if _, err := parseUDPPacket(buf[:n]); err != nil {
+			continue
+		}
+		d.mu.Lock()
+		var control *UDPRelay
+		for r := range d.controls {
+			if r.clientIP.Equal(addr.IP) {
+				control = r
+				break
+			}
+		}
+		if control == nil {
+			d.mu.Unlock()
+			continue
+		}
+		key := addr.String()
+		flow := d.flows[key]
+		if flow == nil {
+			flow = newUDPRelay(control.clientConn, addr, control.bufSize)
+			flow.dataOnly = true
+			flow.dispatcher = d
+			flow.relayConn = d.conn
+			flow.packets = make(chan udpDatagram, 64)
+			d.flows[key] = flow
+			go flow.expireSessions()
+			go func(r *UDPRelay) {
+				for {
+					select {
+					case <-r.done:
+						return
+					case p := <-r.packets:
+						r.handleDatagram(p.data, p.addr)
+					}
+				}
+			}(flow)
+		}
+		flow.mu.Lock()
+		flow.lastActivity = time.Now()
+		flow.mu.Unlock()
+		select {
+		case flow.packets <- udpDatagram{append([]byte(nil), buf[:n]...), addr}:
+		default:
+		}
+		d.mu.Unlock()
+	}
+}
+
+func (d *udpDispatcher) Close() {
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		close(d.done)
+		d.conn.Close()
+		var relays []*UDPRelay
+		for r := range d.controls {
+			relays = append(relays, r)
+		}
+		for _, r := range d.flows {
+			relays = append(relays, r)
+		}
+		d.controls = make(map[*UDPRelay]bool)
+		d.flows = make(map[string]*UDPRelay)
+		d.mu.Unlock()
+		for _, r := range relays {
+			r.Close()
+		}
+	})
 }
 
 // newUDPRelay creates a new UDPRelay bound to the given TCP control connection.
 func newUDPRelay(clientConn net.Conn, clientAddr *net.UDPAddr, bufSize int) *UDPRelay {
+	var clientIP net.IP
+	if tcpAddr, ok := clientConn.RemoteAddr().(*net.TCPAddr); ok {
+		clientIP = append(net.IP(nil), tcpAddr.IP...)
+	} else if host, _, err := net.SplitHostPort(clientConn.RemoteAddr().String()); err == nil {
+		clientIP = net.ParseIP(host)
+	}
+	// The request cannot override the authenticated peer's IP. Preserve an
+	// explicitly requested port, including when the request IP is unspecified.
+	endpoint := &net.UDPAddr{IP: clientIP}
+	if clientAddr != nil {
+		endpoint.Port = clientAddr.Port
+	}
 	return &UDPRelay{
 		clientConn: clientConn,
-		clientAddr: clientAddr,
+		clientIP:   clientIP,
+		clientAddr: endpoint,
 		bufSize:    bufSize,
 		done:       make(chan struct{}),
 		sessions:   make(map[string]*targetSession),
@@ -140,6 +335,9 @@ func newUDPRelay(clientConn net.Conn, clientAddr *net.UDPAddr, bufSize int) *UDP
 // Start begins UDP relay: binds a UDP socket and starts forwarding.
 // Returns the local address the relay is listening on.
 func (r *UDPRelay) Start() (*net.UDPAddr, error) {
+	if r.clientIP == nil || r.clientIP.IsUnspecified() {
+		return nil, fmt.Errorf("cannot determine UDP client's TCP peer IP")
+	}
 	addr, err := net.ResolveUDPAddr("udp4", "0.0.0.0:0")
 	if err != nil {
 		return nil, fmt.Errorf("resolve: %w", err)
@@ -182,7 +380,7 @@ func (r *UDPRelay) Close() {
 
 	log.Printf("[%s] UDP relay closed (%d active sessions cleaned up)", r.clientConn.RemoteAddr(), len(r.sessions))
 
-	if r.relayConn != nil {
+	if r.relayConn != nil && r.dispatcher == nil {
 		r.relayConn.Close()
 	}
 	for k, s := range r.sessions {
@@ -190,6 +388,12 @@ func (r *UDPRelay) Close() {
 		delete(r.sessions, k)
 	}
 	r.mu.Unlock()
+	if !r.dataOnly {
+		r.clientConn.Close()
+	}
+	if r.dispatcher != nil && !r.dataOnly {
+		r.dispatcher.unregister(r)
+	}
 }
 
 // expireSessions cleans up target sessions that have been idle for more than
@@ -235,31 +439,52 @@ func (r *UDPRelay) relayLoop() {
 			return
 		}
 
-		// If client sent from 0.0.0.0:0 (or unspecified), learn the real address
-		r.mu.Lock()
-		if r.clientAddr == nil || r.clientAddr.IP.IsUnspecified() || r.clientAddr.Port == 0 {
-			r.clientAddr = senderAddr
-		}
-		r.mu.Unlock()
-
-		// Parse SOCKS5 UDP header
-		hdr, err := parseUDPPacket(buf[:n])
-		if err != nil {
-			log.Printf("[%s] UDP packet parse error from %s: %v", r.clientConn.RemoteAddr(), senderAddr, err)
-			continue
-		}
-
-		targetKey := net.JoinHostPort(hdr.Addr, fmt.Sprintf("%d", hdr.Port))
-		log.Printf("[%s] UDP RELAY %s -> %s (%d bytes)", r.clientConn.RemoteAddr(), senderAddr, targetKey, len(hdr.Data))
-
-		// Forward payload to target and handle response
-		r.forwardToTarget(targetKey, hdr.Data, senderAddr)
+		r.handleDatagram(buf[:n], senderAddr)
 	}
+}
+
+func (r *UDPRelay) handleDatagram(packet []byte, senderAddr *net.UDPAddr) {
+	// Only the host authenticated on the TCP control connection may use
+	// this relay. Do this check before learning the UDP endpoint, otherwise
+	// the first packet from an attacker could permanently claim the relay.
+	if !r.clientIP.Equal(senderAddr.IP) {
+		return
+	}
+
+	// Parse SOCKS5 UDP header
+	hdr, err := parseUDPPacket(packet)
+	if err != nil {
+		log.Printf("[%s] UDP packet parse error from %s: %v", r.clientConn.RemoteAddr(), senderAddr, err)
+		return
+	}
+
+	// Only valid packets may claim an unspecified port. Keep the endpoint
+	// immutable after binding, since response readers use it concurrently.
+	r.mu.Lock()
+	if r.clientAddr.Port == 0 {
+		r.clientAddr = senderAddr
+	} else if !r.clientAddr.IP.Equal(senderAddr.IP) || r.clientAddr.Port != senderAddr.Port {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	targetKey := net.JoinHostPort(hdr.Addr, fmt.Sprintf("%d", hdr.Port))
+	log.Printf("[%s] UDP RELAY %s -> %s (%d bytes)", r.clientConn.RemoteAddr(), senderAddr, targetKey, len(hdr.Data))
+
+	// Forward payload to target and handle response
+	r.forwardToTarget(targetKey, hdr.Data, senderAddr)
 }
 
 // forwardToTarget sends data to the target and relays the response back.
 func (r *UDPRelay) forwardToTarget(targetKey string, data []byte, senderAddr *net.UDPAddr) {
 	r.mu.Lock()
+	select {
+	case <-r.done:
+		r.mu.Unlock()
+		return
+	default:
+	}
 	sess, exists := r.sessions[targetKey]
 	if !exists {
 		// Create a new UDP socket for this target
@@ -293,7 +518,7 @@ func (r *UDPRelay) forwardToTarget(targetKey string, data []byte, senderAddr *ne
 	// Send data to target
 	if _, err := sess.conn.Write(data); err != nil {
 		log.Printf("[%s] UDP write to target %s: %v", r.clientConn.RemoteAddr(), targetKey, err)
-		r.removeSession(targetKey)
+		r.removeSession(targetKey, sess)
 	}
 }
 
@@ -308,12 +533,17 @@ func (r *UDPRelay) responseReader(targetKey string, sess *targetSession, raddr *
 		default:
 		}
 
-		sess.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		sess.conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		n, err := sess.conn.Read(buf)
 		if err != nil {
-			r.removeSession(targetKey)
+			r.removeSession(targetKey, sess)
 			return
 		}
+
+		r.mu.Lock()
+		sess.lastUsed = time.Now()
+		r.lastActivity = time.Now()
+		r.mu.Unlock()
 
 		// Wrap response with SOCKS5 UDP header
 		wrapped, err := buildUDPPacket(targetKey, buf[:n])
@@ -340,9 +570,9 @@ func (r *UDPRelay) responseReader(targetKey string, sess *targetSession, raddr *
 
 // removeSession removes a target session and closes its socket.
 // Safe to call after Close since sessions map may be nil.
-func (r *UDPRelay) removeSession(targetKey string) {
+func (r *UDPRelay) removeSession(targetKey string, expected *targetSession) {
 	r.mu.Lock()
-	if sess, ok := r.sessions[targetKey]; ok {
+	if sess, ok := r.sessions[targetKey]; ok && sess == expected {
 		sess.conn.Close()
 		delete(r.sessions, targetKey)
 	}
